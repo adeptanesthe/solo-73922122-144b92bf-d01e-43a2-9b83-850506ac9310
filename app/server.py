@@ -10,8 +10,9 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request
 
+import lp
 from db import Store
-from lp import N_YEARS, feasible, pv_bounds
+from lp import N_YEARS, bounds_from_vertices, build_constraints, vertices
 
 BASE_DIR = Path(__file__).resolve().parent
 SAMPLES_DIR = Path(os.environ.get("SAMPLES_DIR", BASE_DIR.parent / "samples"))
@@ -99,13 +100,27 @@ def create_app(db_path=None, samples_dir=None, seed=True):
         p = samples_dir / fname
         return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
 
+    def curves(bonds):
+        """一批债券（dict 或 (cfs, bid, ask) 元组）的全部可行贴现曲线顶点。"""
+        cons = build_constraints(
+            b if isinstance(b, tuple) else (b["cfs"], b["bid"], b["ask"])
+            for b in bonds
+        )
+        return vertices(cons)
+
     # 首次启动（库中无生效批）时载入合成样例，便于直接体验。
+    # 报价与顶点同事务写入；老库已有生效批则原样使用，不重新枚举。
     if seed and store.active_batch() is None:
         sample = load_sample("quotes_sample.json")
         if sample:
-            bonds = parse_bonds(sample)
-            if feasible([(b["cfs"], b["bid"], b["ask"]) for b in bonds]):
-                store.activate(bonds)
+            try:
+                bonds = parse_bonds(sample)
+            except ValueError:
+                verts = []
+            else:
+                verts = curves(bonds)
+            if verts:
+                store.activate(bonds, verts)
 
     @app.get("/")
     def index():
@@ -126,22 +141,39 @@ def create_app(db_path=None, samples_dir=None, seed=True):
     def api_batch():
         return jsonify({"batch": store.active_batch()})
 
+    @app.get("/healthz")
+    def healthz():
+        """存活探针 + 观测：累计枚举次数（供 Docker HEALTHCHECK 使用）。"""
+        return jsonify({"ok": True, "enum_count": lp.enum_count()})
+
     @app.post("/api/batches")
     def api_post_batch():
         try:
             bonds = parse_bonds(request.get_json(force=True, silent=True))
         except ValueError as e:
             return jsonify({"ok": False, "error": str(e)}), 400
-        # 校验期间不动数据库，上批报价照常可用于估值；
-        # 只有存在可行曲线才原子换批，否则提示冲突并保留上批。
-        if not feasible([(b["cfs"], b["bid"], b["ask"]) for b in bonds]):
+        # 校验期间不动数据库，上批报价照常可用于估值；校验同时得到精确顶点。
+        verts = curves(bonds)
+        if not verts:
             return jsonify({
                 "ok": False,
                 "error": "报价冲突：不存在同时满足全部买卖价区间的可行贴现曲线，"
                          "新批未启用，仍保留上一批报价。",
             }), 409
-        batch_id = store.activate(bonds)
-        return jsonify({"ok": True, "batch_id": batch_id})
+        # 报价与顶点在同一事务里换入；失败则整体回滚，上批及顶点原样保留。
+        try:
+            batch_id = store.activate(bonds, verts)
+        except Exception:
+            app.logger.exception("启用新批失败")
+            return jsonify({
+                "ok": False,
+                "error": "保存新批失败，本次未启用；上一批报价及其曲线仍可用。",
+            }), 500
+        return jsonify({
+            "ok": True,
+            "batch_id": batch_id,
+            "vertex_count": len(verts),
+        })
 
     @app.post("/api/valuation")
     def api_valuation():
@@ -152,16 +184,23 @@ def create_app(db_path=None, samples_dir=None, seed=True):
         snap = store.active_batch()  # 同一读事务快照：上下界必属同一批
         if snap is None:
             return jsonify({"ok": False, "error": "当前无生效报价，请先载入一批报价。"}), 409
-        res = pv_bounds([(b["cfs"], b["bid"], b["ask"]) for b in snap["bonds"]], flows)
+        bonds = [(b["cfs"], b["bid"], b["ask"]) for b in snap["bonds"]]
+        # 正常路径直接读已保存的顶点；只有老库缺顶点时才补算一次并写回。
+        verts, backfilled = store.ensure_vertices(snap["id"], bonds, curves)
+        res = bounds_from_vertices(verts, flows)
         if res is None:  # 启用前已校验可行性，正常不会走到这里
             return jsonify({"ok": False, "error": "生效报价无可行曲线"}), 500
         (lo_v, lo_c), (hi_v, hi_c) = res
-        return jsonify({
+        payload = {
             "ok": True,
             "batch_id": snap["id"],
             "lower": _bound_json(lo_v, lo_c),
             "upper": _bound_json(hi_v, hi_c),
-        })
+        }
+        if backfilled:
+            # 仅用于说明本次估值走了补算路径；不改变估值语义。
+            payload["backfilled"] = True
+        return jsonify(payload)
 
     return app
 

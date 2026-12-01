@@ -113,7 +113,10 @@ async function refreshBatch() {
     return;
   }
   $("batchBadge").textContent = "批号 #" + batch.id;
-  $("batchTime").textContent = "生效于 " + batch.created_at + " · 共 " + batch.bonds.length + " 只";
+  $("batchTime").textContent = "生效于 " + batch.created_at + " · 共 " + batch.bonds.length + " 只" +
+    (batch.vertex_count === null || batch.vertex_count === undefined
+      ? " · 旧库未存顶点（首次估值补算一次）"
+      : " · 已存 " + batch.vertex_count + " 个精确顶点");
   for (const b of batch.bonds) {
     const tr = document.createElement("tr");
     for (const v of [b.name, ...b.cfs, b.bid, b.ask]) {
@@ -139,10 +142,12 @@ $("btnSubmitQuotes").onclick = async () => {
   });
   const data = await r.json();
   if (data.ok) {
-    show($("quotesResult"), true, "新批已启用：批号 #" + data.batch_id);
+    show($("quotesResult"), true,
+      "新批已启用：批号 #" + data.batch_id + "（已保存 " + data.vertex_count + " 个精确顶点）");
     refreshBatch();
   } else {
-    show($("quotesResult"), false, "（HTTP " + r.status + "）" + data.error);
+    show($("quotesResult"), false, "启用失败（HTTP " + r.status + "）：" + data.error +
+      "\n上一批报价及其顶点仍可用。");
   }
 };
 
@@ -164,7 +169,8 @@ $("btnValue").onclick = async () => {
     "     达到曲线 d = (" + b.factors.join(", ") + ")";
   show($("valResult"), true,
     "批号 #" + data.batch_id + "（两个端点同属该批）\n" +
-    line("下界", data.lower) + "\n" + line("上界", data.upper));
+    line("下界", data.lower) + "\n" + line("上界", data.upper) +
+    (data.backfilled ? "\n（本批顶点为旧库补算，已保存供后续与重启复用）" : ""));
 };
 
 $("quotesText").value = SAMPLE;

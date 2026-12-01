@@ -12,10 +12,25 @@
 精确运算，不存在浮点误差。
 """
 
+import threading
 from fractions import Fraction
 from itertools import combinations
 
 N_YEARS = 4
+
+_enum_calls = 0
+_enum_guard = threading.Lock()
+
+
+def enum_count():
+    """累计顶点枚举次数（自测/运维观测用）。"""
+    return _enum_calls
+
+
+def reset_enum_count():
+    global _enum_calls
+    with _enum_guard:
+        _enum_calls = 0
 
 
 def _solve_square(A, b):
@@ -62,6 +77,9 @@ def build_constraints(bonds):
 
 def vertices(cons, n=N_YEARS):
     """枚举多面体 {x : a·x <= b} 的全部可行顶点。"""
+    global _enum_calls
+    with _enum_guard:
+        _enum_calls += 1
     found = {}
     for combo in combinations(cons, n):
         A = [c[0] for c in combo]
@@ -79,13 +97,12 @@ def feasible(bonds):
     return bool(vertices(build_constraints(bonds)))
 
 
-def pv_bounds(bonds, portfolio):
-    """组合现值的精确上下界。
+def bounds_from_vertices(verts, portfolio):
+    """在给定顶点集上求组合现值的精确上下界。
 
-    返回 ((下界值, 达到下界的曲线), (上界值, 达到上界的曲线))；
-    无可行曲线时返回 None。值与曲线分量均为 Fraction（单位：分）。
+    顶点须来自同一批报价。返回 ((下界值, 达到下界的曲线),
+    (上界值, 达到上界的曲线))；顶点集为空时返回 None。
     """
-    verts = vertices(build_constraints(bonds))
     if not verts:
         return None
     p = [Fraction(v) for v in portfolio]
@@ -93,3 +110,12 @@ def pv_bounds(bonds, portfolio):
     lo = min(scored, key=lambda t: t[0])
     hi = max(scored, key=lambda t: t[0])
     return lo, hi
+
+
+def pv_bounds(bonds, portfolio):
+    """组合现值的精确上下界。
+
+    返回 ((下界值, 达到下界的曲线), (上界值, 达到上界的曲线))；
+    无可行曲线时返回 None。值与曲线分量均为 Fraction（单位：分）。
+    """
+    return bounds_from_vertices(vertices(build_constraints(bonds)), portfolio)
