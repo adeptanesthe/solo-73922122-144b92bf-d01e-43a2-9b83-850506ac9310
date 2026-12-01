@@ -1,0 +1,16 @@
+services:
+  web:
+    build: .
+    image: bond-pv-bounds:latest
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/quotes.db
+      SAMPLES_DIR: /srv/samples
+      PORT: "8000"
+    volumes:
+      - quotes-data:/data
+    restart: unless-stopped
+
+volumes:
+  quotes-data:

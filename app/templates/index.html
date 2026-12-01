@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>债券组合估值 · 可行贴现曲线</title>
+<style>
+  :root { --bg:#0f1420; --panel:#1a2233; --line:#2a3550; --fg:#e8ecf4;
+          --dim:#8b96ad; --accent:#4da3ff; --ok:#37c871; --err:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:14px/1.6 "PingFang SC","Microsoft YaHei",system-ui,sans-serif; }
+  header { display:flex; align-items:baseline; gap:16px; padding:16px 24px;
+           border-bottom:1px solid var(--line); }
+  h1 { font-size:18px; margin:0; }
+  h2 { font-size:15px; margin:0 0 12px; color:var(--accent); }
+  main { display:grid; gap:20px; grid-template-columns:1fr 1fr;
+         padding:20px 24px; max-width:1200px; }
+  section { background:var(--panel); border:1px solid var(--line);
+            border-radius:10px; padding:16px 18px; }
+  #panel-batch { grid-column:1 / -1; }
+  table { border-collapse:collapse; width:100%; }
+  th, td { padding:6px 10px; text-align:right; border-bottom:1px solid var(--line);
+           font-variant-numeric:tabular-nums; }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--dim); font-weight:normal; }
+  .badge { background:var(--accent); color:#06121f; border-radius:6px;
+           padding:2px 10px; font-weight:600; }
+  .dim { color:var(--dim); }
+  textarea { width:100%; background:#0c1018; color:var(--fg); border:1px solid var(--line);
+             border-radius:8px; padding:10px; font:12px/1.5 ui-monospace,Consolas,monospace; }
+  button { background:#26314a; color:var(--fg); border:1px solid var(--line);
+           border-radius:8px; padding:7px 14px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#06121f; font-weight:600; }
+  .btns { display:flex; gap:8px; margin:10px 0; flex-wrap:wrap; }
+  .result { margin-top:10px; padding:10px 12px; border-radius:8px; display:none;
+            white-space:pre-wrap; font:13px/1.7 ui-monospace,Consolas,monospace; }
+  .result.ok  { display:block; background:rgba(55,200,113,.12); border:1px solid var(--ok); }
+  .result.err { display:block; background:rgba(255,107,107,.12); border:1px solid var(--err); }
+  .flows { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-bottom:10px; }
+  .flows label { display:block; color:var(--dim); font-size:12px; margin-bottom:4px; }
+  .flows input { width:100%; background:#0c1018; color:var(--fg); border:1px solid var(--line);
+                 border-radius:8px; padding:8px; font:13px ui-monospace,Consolas,monospace; }
+  .bound { margin:6px 0; }
+  .bound b { color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>债券组合估值 · 可行贴现曲线</h1>
+  <span id="batchBadge" class="badge">批号 —</span>
+  <span id="batchTime" class="dim"></span>
+</header>
+<main>
+  <section id="panel-batch">
+    <h2>当前生效报价（金额单位：分）</h2>
+    <table id="bondTable">
+      <thead><tr>
+        <th>债券</th><th>第1年现金流</th><th>第2年现金流</th><th>第3年现金流</th>
+        <th>第4年现金流</th><th>买价 bid</th><th>卖价 ask</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section id="panel-quotes">
+    <h2>整批更换报价（至多 8 只，整数分）</h2>
+    <textarea id="quotesText" rows="16" spellcheck="false"></textarea>
+    <div class="btns">
+      <button id="btnSample">填入样例</button>
+      <button id="btnSampleV2">填入样例 v2</button>
+      <button id="btnConflict">填入冲突样例</button>
+      <button id="btnSubmitQuotes" class="primary">校验并启用新批</button>
+    </div>
+    <div id="quotesResult" class="result"></div>
+  </section>
+
+  <section id="panel-val">
+    <h2>组合估值（逐年净现金流，分，可正可负）</h2>
+    <div class="flows">
+      <div><label>第1年</label><input id="f1" value="10000"></div>
+      <div><label>第2年</label><input id="f2" value="-5000"></div>
+      <div><label>第3年</label><input id="f3" value="2000"></div>
+      <div><label>第4年</label><input id="f4" value="8000"></div>
+    </div>
+    <button id="btnValue" class="primary">估值</button>
+    <div id="valResult" class="result"></div>
+  </section>
+</main>
+
+<script>
+const SAMPLE   = {{ sample_json | tojson }};
+const SAMPLE_V2 = {{ sample_v2_json | tojson }};
+const CONFLICT = {{ conflict_json | tojson }};
+
+const $ = id => document.getElementById(id);
+const fmtInt = n => Number(n).toLocaleString("en-US");
+
+function show(el, ok, text) {
+  el.className = "result " + (ok ? "ok" : "err");
+  el.textContent = text;
+}
+
+async function refreshBatch() {
+  const r = await fetch("/api/batch");
+  const { batch } = await r.json();
+  const tbody = document.querySelector("#bondTable tbody");
+  tbody.innerHTML = "";
+  if (!batch) {
+    $("batchBadge").textContent = "批号 —";
+    $("batchTime").textContent = "（无生效报价）";
+    return;
+  }
+  $("batchBadge").textContent = "批号 #" + batch.id;
+  $("batchTime").textContent = "生效于 " + batch.created_at + " · 共 " + batch.bonds.length + " 只";
+  for (const b of batch.bonds) {
+    const tr = document.createElement("tr");
+    for (const v of [b.name, ...b.cfs, b.bid, b.ask]) {
+      const td = document.createElement("td");
+      td.textContent = typeof v === "number" ? fmtInt(v) : v;
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+}
+
+$("btnSample").onclick   = () => { $("quotesText").value = SAMPLE; };
+$("btnSampleV2").onclick = () => { $("quotesText").value = SAMPLE_V2; };
+$("btnConflict").onclick = () => { $("quotesText").value = CONFLICT; };
+
+$("btnSubmitQuotes").onclick = async () => {
+  let payload;
+  try { payload = JSON.parse($("quotesText").value); }
+  catch (e) { show($("quotesResult"), false, "JSON 解析失败：" + e.message); return; }
+  const r = await fetch("/api/batches", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload),
+  });
+  const data = await r.json();
+  if (data.ok) {
+    show($("quotesResult"), true, "新批已启用：批号 #" + data.batch_id);
+    refreshBatch();
+  } else {
+    show($("quotesResult"), false, "（HTTP " + r.status + "）" + data.error);
+  }
+};
+
+$("btnValue").onclick = async () => {
+  const flows = [];
+  for (const id of ["f1","f2","f3","f4"]) {
+    const s = $(id).value.trim();
+    if (!/^-?\d+$/.test(s)) { show($("valResult"), false, "净现金流须为整数（分）：" + s); return; }
+    flows.push(parseInt(s, 10));
+  }
+  const r = await fetch("/api/valuation", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ flows }),
+  });
+  const data = await r.json();
+  if (!data.ok) { show($("valResult"), false, "（HTTP " + r.status + "）" + data.error); return; }
+  const line = (tag, b) =>
+    tag + "  " + b.value_cents + " 分（精确 " + b.value_exact + "）\n" +
+    "     达到曲线 d = (" + b.factors.join(", ") + ")";
+  show($("valResult"), true,
+    "批号 #" + data.batch_id + "（两个端点同属该批）\n" +
+    line("下界", data.lower) + "\n" + line("上界", data.upper));
+};
+
+$("quotesText").value = SAMPLE;
+refreshBatch();
+</script>
+</body>
+</html>
